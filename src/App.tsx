@@ -16,9 +16,6 @@ import { t, type Lang } from "./i18n";
 import { useLang } from "./hooks/useLang";
 import SettingsDrawer from "./components/SettingsDrawer";
 import { API_BASE as API_BASE_RAW } from "./config";
-
-// ✅ ASK (SQL/NQL) existente
-import { askLLM, type AskResponse } from "./api/askClient";
 import GenericResultChart from "./components/GenericResultChart";
 
 /* =============================================================================
@@ -75,7 +72,7 @@ const LS_MESSAGES = "mikpi:messages";
 const LS_CHARTS = "mikpi:generated";
 const LS_SIDEBAR = "mikpi:sidebar-collapsed";
 
-/* ===== API chat (ahora soporta Authorization y charts de DB) ===== */
+/* ===== API chat (Authorization + charts de DB) ===== */
 async function chatWithAI(
   history: ChatMessage[],
   mesActivo: string | null,
@@ -124,19 +121,13 @@ function localizeTitle(spec: ChartSpec, lang: "es" | "en"): string {
   const p = spec.params || {};
   switch (spec.intent) {
     case "ventas_vs_gastos_mes":
-      return lang === "en"
-        ? `Sales vs Expenses (last ${p.months ?? 8} months)`
-        : `Ventas vs Gastos (últimos ${p.months ?? 8} meses)`;
+      return lang === "en" ? `Sales vs Expenses (last ${p.months ?? 8} months)` : `Ventas vs Gastos (últimos ${p.months ?? 8} meses)`;
     case "evolucion_ventas_n_meses":
-      return lang === "en"
-        ? `Sales evolution (last ${p.months ?? 6} months)`
-        : `Evolución de ventas (últimos ${p.months ?? 6} meses)`;
+      return lang === "en" ? `Sales evolution (last ${p.months ?? 6} months)` : `Evolución de ventas (últimos ${p.months ?? 6} meses)`;
     case "ventas_por_canal_mes":
       return lang === "en" ? "Sales by channel (active month)" : "Ventas por canal (mes activo)";
     case "top_canales":
-      return lang === "en"
-        ? `Top ${p.topN ?? 5} channels (active month)`
-        : `Top ${p.topN ?? 5} canales (mes activo)`;
+      return lang === "en" ? `Top ${p.topN ?? 5} channels (active month)` : `Top ${p.topN ?? 5} canales (mes activo)`;
     case "ventas_vs_gastos_dos_meses": {
       const [a, b] = Array.isArray(p.months) ? p.months : [];
       const A = MONTH_LABELS[lang][monthFromYM(a) ?? ""] ?? a ?? "?";
@@ -144,9 +135,7 @@ function localizeTitle(spec: ChartSpec, lang: "es" | "en"): string {
       return lang === "en" ? `Sales vs Expenses (${A} vs ${B})` : `Ventas vs Gastos (${A} vs ${B})`;
     }
     case "nuevos_clientes_n_meses":
-      return lang === "en"
-        ? `New customers (last ${p.months ?? 6} months)`
-        : `Nuevos clientes (últimos ${p.months ?? 6} meses)`;
+      return lang === "en" ? `New customers (last ${p.months ?? 6} months)` : `Nuevos clientes (últimos ${p.months ?? 6} meses)`;
     default:
       return spec.title;
   }
@@ -179,19 +168,12 @@ export default function App() {
   const [isTyping, setIsTyping] = useState<boolean>(false);
   const lastUserRef = useRef<string>("");
 
-  /* ASK (SQL/NQL) */
-  const [askText, setAskText] = useState<string>("");
-  const [askLoading, setAskLoading] = useState<boolean>(false);
-  const [askError, setAskError] = useState<string | null>(null);
-  const [askResult, setAskResult] = useState<AskResponse | null>(null);
-
   /* Cancelación chat */
   const abortRef = useRef<AbortController | null>(null);
   useEffect(() => () => { abortRef.current?.abort(); }, []);
 
-  /* Gráficos generados por /chat (especificaciones locales) */
+  /* Specs generadas localmente y charts de DB */
   const [generated, setGenerated] = useState<ChartSpec[]>([]);
-  /* NUEVO: Gráficos con datos reales de la DB devueltos por /api/chat */
   const [dbCharts, setDbCharts] = useState<DBChart[]>([]);
 
   /* Auto-scroll chat */
@@ -220,7 +202,7 @@ export default function App() {
   useEffect(() => { try { localStorage.setItem(LS_MESSAGES, JSON.stringify(messages)); } catch {} }, [messages]);
   useEffect(() => { try { localStorage.setItem(LS_CHARTS, JSON.stringify(generated)); } catch {} }, [generated]);
 
-  /* Datos */
+  /* Datos clásicos (no romper si no hay URLs) */
   const { ventas, clientes, serieBar, kpis, loading, err } =
     (useSheetData() as UseSheetDataReturn) || ({} as UseSheetDataReturn);
 
@@ -239,7 +221,7 @@ export default function App() {
   }, [mesesDisponibles, mesSel]);
   const mesActivo = mesSel || (mesesDisponibles.length ? (mesesDisponibles.at(-1) as string) : null);
 
-  /* Enviar Chat */
+  /* Enviar Chat (único chat) */
   const enviar = async (overrideText?: string) => {
     const text = (overrideText ?? input).trim();
     if (!text) return;
@@ -254,7 +236,6 @@ export default function App() {
       return;
     }
 
-    // Token de Clerk (si no hay, avisamos)
     const token = await getToken().catch(() => null);
     if (!token && isSignedIn === false) {
       setMessages((p) => [...p, { role: "assistant", content: lang === "en"
@@ -273,12 +254,10 @@ export default function App() {
     if (ai) {
       setMessages((p) => [...p, { role: "assistant" as const, content: ai.assistant || (lang === "en" ? "Got it." : "Entendido.") }]);
 
-      // 1) Charts con datos reales de la DB del tenant
-      if (ai.charts?.length) {
-        setDbCharts(prev => [...ai.charts, ...prev].slice(0, 6));
-      }
+      // 1) Charts reales de la DB del tenant
+      if (ai.charts?.length) setDbCharts(prev => [...ai.charts, ...prev].slice(0, 6));
 
-      // 2) Specs locales (fallback/extra)
+      // 2) Specs locales como apoyo
       if (ai.specs?.length) {
         setGenerated((prev) => [...ai.specs, ...prev].slice(0, 8));
       } else {
@@ -312,24 +291,6 @@ export default function App() {
   const onDetener = () => { abortRef.current?.abort(); setIsTyping(false); };
   const onClearChat = () => { setMessages([{ role: "assistant", content: t(lang, "chat.greeting") }]); setGenerated([]); setDbCharts([]); };
 
-  /* Ejecutar ASK */
-  async function runAsk() {
-    if (!askText.trim()) return;
-    setAskLoading(true); setAskError(null);
-    try {
-      const res = await askLLM(askText.trim(), lang, {
-        ventasMonths: Array.from(new Set(serieBar?.map(p => p.mes) ?? [])),
-        clientesMonths: Array.from(new Set(clientes?.map(c => c?.fecha && ymKey(c.fecha)).filter(Boolean) as string[])),
-      });
-      setAskResult(res);
-    } catch (e: any) {
-      setAskError(e?.message || String(e));
-    } finally {
-      setAskLoading(false);
-    }
-  }
-  function clearAsk() { setAskResult(null); setAskText(""); setAskError(null); }
-
   /* Tooltip Recharts */
   const tooltipStyle: React.CSSProperties = {
     backgroundColor: theme === "dark" ? "#18181b" : "#ffffff",
@@ -338,14 +299,6 @@ export default function App() {
     color: theme === "dark" ? "#e5e7eb" : "#18181b",
     fontSize: "0.875rem",
   };
-
-  /* Sugerencias quick (por si quieres mostrarlas) */
-  const SUGGESTIONS = [
-    t(lang, "chat.example.1"),
-    t(lang, "chat.example.2"),
-    t(lang, "chat.example.3"),
-    t(lang, "chat.example.4"),
-  ].filter(Boolean);
 
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
@@ -408,7 +361,7 @@ export default function App() {
             <SignedIn><UserButton afterSignOutUrl="/" /></SignedIn>
             <SignedOut>
               <SignInButton mode="modal">
-                <button className="px-3 py-1.5 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-sm hover:bg-zinc-800 dark:hover:bg-zinc-200 transition-colors">
+                <button className="px-3 py-1.5 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-sm hover:bg-zinc-800 dark:hover:text-zinc-200 transition-colors">
                   {t(lang, "auth.signin")}
                 </button>
               </SignInButton>
@@ -420,7 +373,7 @@ export default function App() {
       {/* Layout principal */}
       <div className="mx-auto max-w-7xl">
         <div className="flex">
-          {/* Sidebar / Chat + Ask */}
+          {/* Sidebar / Chat */}
           <aside
             className={`
               relative shrink-0 transition-all duration-300 ease-out
@@ -431,20 +384,8 @@ export default function App() {
           >
             {collapsed ? (
               <div className="h-full flex flex-col items-center justify-start pt-4 gap-3">
-                <button
-                  onClick={() => setCollapsed(false)}
-                  className="rounded-full p-2 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                  title={lang === "en" ? "Open chat" : "Abrir chat"}
-                >
-                  💬
-                </button>
-                <button
-                  onClick={() => setDrawerOpen(true)}
-                  className="rounded-full p-2 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                  title={lang === "en" ? "Settings" : "Ajustes"}
-                >
-                  ☰
-                </button>
+                <button onClick={() => setCollapsed(false)} className="rounded-full p-2 hover:bg-zinc-100 dark:hover:bg-zinc-800" title={lang === "en" ? "Open chat" : "Abrir chat"}>💬</button>
+                <button onClick={() => setDrawerOpen(true)} className="rounded-full p-2 hover:bg-zinc-100 dark:hover:bg-zinc-800" title={lang === "en" ? "Settings" : "Ajustes"}>☰</button>
               </div>
             ) : (
               <div className="p-4 h-full overflow-y-auto no-scrollbar">
@@ -471,29 +412,9 @@ export default function App() {
 
                 {/* Acciones Chat */}
                 <div className="mt-2 flex flex-wrap gap-2">
-                  <button
-                    onClick={onRegenerar}
-                    disabled={!lastUserRef.current || isTyping}
-                    className="text-xs px-2 py-1 rounded-lg border border-zinc-300/40 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
-                    title={lang === "en" ? "Regenerate last request" : "Regenerar última petición"}
-                  >
-                    🔁 {lang === "en" ? "Regenerate" : "Regenerar"}
-                  </button>
-                  <button
-                    onClick={onDetener}
-                    disabled={!isTyping}
-                    className="text-xs px-2 py-1 rounded-lg border border-zinc-300/40 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
-                    title={lang === "en" ? "Stop response" : "Detener respuesta"}
-                  >
-                    ⏹ {lang === "en" ? "Stop" : "Detener"}
-                  </button>
-                  <button
-                    onClick={onClearChat}
-                    className="text-xs px-2 py-1 rounded-lg border border-zinc-300/40 dark:border-zinc-700"
-                    title={lang === "en" ? "Clear chat" : "Limpiar chat"}
-                  >
-                    🧹 {lang === "en" ? "Clear chat" : "Limpiar chat"}
-                  </button>
+                  <button onClick={onRegenerar} disabled={!lastUserRef.current || isTyping} className="text-xs px-2 py-1 rounded-lg border border-zinc-300/40 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50" title={lang === "en" ? "Regenerate last request" : "Regenerar última petición"}>🔁 {lang === "en" ? "Regenerate" : "Regenerar"}</button>
+                  <button onClick={onDetener} disabled={!isTyping} className="text-xs px-2 py-1 rounded-lg border border-zinc-300/40 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50" title={lang === "en" ? "Stop response" : "Detener respuesta"}>⏹ {lang === "en" ? "Stop" : "Detener"}</button>
+                  <button onClick={onClearChat} className="text-xs px-2 py-1 rounded-lg border border-zinc-300/40 dark:border-zinc-700" title={lang === "en" ? "Clear chat" : "Limpiar chat"}>🧹 {lang === "en" ? "Clear chat" : "Limpiar chat"}</button>
                 </div>
 
                 {/* Mensajes del Chat */}
@@ -516,43 +437,6 @@ export default function App() {
                     </div>
                   )}
                 </div>
-
-                {/* ASK (SQL/NQL) */}
-                <div className="mt-6 border-t border-zinc-200 dark:border-zinc-800 pt-4">
-                  <div className="text-sm font-medium mb-2">
-                    {lang==="en" ? "Ask (any data question)" : "Ask (pregunta libre)"}
-                  </div>
-                  <div className="flex gap-2">
-                    <input
-                      className="flex-1 rounded-lg border border-zinc-200 dark:border-zinc-700 px-3 py-2 text-sm bg-white dark:bg-zinc-900"
-                      placeholder={lang==="en" ? "e.g., most profitable customers" : "ej., clientes más rentables"}
-                      value={askText}
-                      onChange={(e)=>setAskText(e.target.value)}
-                      onKeyDown={(e)=>{ if(e.key==="Enter") runAsk(); }}
-                    />
-                    <button
-                      onClick={runAsk}
-                      disabled={askLoading}
-                      className="rounded-lg px-3 py-2 text-sm bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 disabled:opacity-50"
-                    >
-                      {askLoading ? (lang==="en"?"Running...":"Ejecutando...") : "Ask"}
-                    </button>
-                    {askResult && (
-                      <button
-                        onClick={clearAsk}
-                        className="rounded-lg px-3 py-2 text-sm border border-zinc-300/40 dark:border-zinc-700"
-                      >
-                        {lang==="en" ? "Clear" : "Limpiar"}
-                      </button>
-                    )}
-                  </div>
-                  {askError && <div className="mt-2 text-xs text-rose-600">{askError}</div>}
-                  {askResult?.askBack && (
-                    <div className="mt-2 text-xs text-zinc-500">
-                      <strong>{lang==="en"?"Clarify:":"Aclarar:"}</strong> {askResult.askBack}
-                    </div>
-                  )}
-                </div>
               </div>
             )}
 
@@ -570,117 +454,23 @@ export default function App() {
           <main className="flex-1 overflow-hidden">
             <div className="p-4 lg:p-6 space-y-4">
               {/* KPIs */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <KpiCard label={t(lang, "kpi.salesMonth")} value={kpis ? euro(kpis.ventasMes) : "—"}
-                         delta={kpis ? pct(kpis.deltaVentas) : "—"} positive={(kpis?.deltaVentas ?? 0) >= 0} loading={loading} />
-                <KpiCard label={t(lang, "kpi.newCustomers")} value={kpis?.nuevosMes ?? "—"}
-                         delta={kpis ? pct(kpis.deltaNuevos) : "—"} positive={(kpis?.deltaNuevos ?? 0) >= 0} loading={loading} />
-                <KpiCard label={t(lang, "kpi.avgTicket")} value={kpis ? euro(kpis.ticketMedio) : "—"}
-                         delta={kpis ? pct(kpis.deltaTicket) : "—"} positive={(kpis?.deltaTicket ?? 0) >= 0} loading={loading} />
-              </div>
+              <KpiRow />
 
               {/* Gráfico por defecto */}
-              <ChartCard title={t(lang, "chart.bar.title")}>
-                {loading ? (
-                  <div className="h-full grid place-items-center text-sm text-zinc-500">{t(lang, "loading")}</div>
-                ) : err ? (
-                  <div className="h-full grid place-items-center text-sm text-rose-600">
-                    {t(lang, "error")}: {typeof err === "string" ? err : String((err as any)?.message ?? err)}
-                  </div>
-                ) : !serieBar?.length ? (
-                  <div className="h-full grid place-items-center text-sm text-zinc-500">{t(lang, "nodata")}</div>
-                ) : (
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={serieBar} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
-                      <CartesianGrid strokeDasharray="3 3" strokeOpacity={0.2} />
-                      <XAxis dataKey="mes" stroke="currentColor" />
-                      <YAxis stroke="currentColor" />
-                      <Tooltip contentStyle={tooltipStyle} />
-                      <Legend />
-                      <Bar dataKey="gastos" name={lang === "en" ? "Expenses" : "Gastos"} radius={[6, 6, 0, 0]}
-                           fill={theme === "dark" ? "#22c55e" : "#16a34a"} isAnimationActive animationDuration={800} />
-                      <Bar dataKey="ventas" name={lang === "en" ? "Sales" : "Ventas"} radius={[6, 6, 0, 0]}
-                           fill={theme === "dark" ? "#3b82f6" : "#2563eb"} isAnimationActive animationDuration={800} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                )}
-              </ChartCard>
+              <DefaultBarChart theme={theme} tooltipStyle={tooltipStyle} loading={loading} err={err} serieBar={serieBar} lang={lang} />
 
-              {/* Resultados ASK */}
-              {askResult && (
-                <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4">
-                  <div className="flex items-center justify-between">
-                    <div className="font-medium text-zinc-800 dark:text-zinc-200">
-                      {askResult.chartSpec?.title || (lang==="en"?"Generated chart":"Gráfico generado")}
-                    </div>
-                    <div className="text-xs text-zinc-500">{askResult.explanation}</div>
-                  </div>
-
-                  <div className="mt-3">
-                    <GenericResultChart
-                      fields={askResult.fields}
-                      rows={askResult.rows}
-                      spec={askResult.chartSpec}
-                      height={320}
-                    />
-                  </div>
-
-                  <details className="mt-3 rounded-xl border border-zinc-200 dark:border-zinc-800 p-3">
-                    <summary className="text-sm cursor-pointer">{lang==="en"?"Show details":"Ver detalles"}</summary>
-                    <div className="mt-2">
-                      <div className="text-xs font-mono whitespace-pre-wrap break-words">{askResult.sql}</div>
-                      <div className="mt-3 overflow-auto">
-                        <table className="min-w-full text-xs">
-                          <thead>
-                            <tr>{askResult.fields.map(f => <th key={f} className="text-left pr-4 py-1">{f}</th>)}</tr>
-                          </thead>
-                          <tbody>
-                            {askResult.rows.slice(0,100).map((r,i)=>(
-                              <tr key={i}>
-                                {askResult.fields.map(f => <td key={f} className="pr-4 py-1">{String(r[f])}</td>)}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  </details>
-                </div>
-              )}
-
-              {/* Insights */}
-              <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4">
-                <div className="font-medium text-zinc-800 dark:text-zinc-200">{t(lang, "insights.title")}</div>
-                <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
-                  {kpis
-                    ? t(lang, "insights.text", { sales: euro(kpis.ventasMes), delta: pct(kpis.deltaVentas), ticket: euro(kpis.ticketMedio) })
-                    : lang === "en" ? "Load your data to see insights." : "Carga tus datos para ver insights."}
-                </p>
-              </div>
-
-              {/* Gráficos IA (del chat) - specs locales */}
+              {/* Gráficos IA (especificaciones locales) */}
               {generated.length > 0 && (
                 <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4">
                   <div className="flex items-center justify-between">
                     <div className="font-medium text-zinc-800 dark:text-zinc-200">{t(lang, "ai.title")}</div>
-                    <button onClick={() => setGenerated([])}
-                            className="text-xs text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300"
-                            title={t(lang, "ai.clear")}>
-                      {t(lang, "ai.clear")}
-                    </button>
+                    <button onClick={() => setGenerated([])} className="text-xs text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300" title={t(lang, "ai.clear")}>{t(lang, "ai.clear")}</button>
                   </div>
-
                   <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-4">
                     {generated.map((spec) => (
                       <div key={spec.id || Math.random().toString(36).slice(2)} className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3">
                         <div className="text-sm font-medium mb-2">{localizeTitle(spec, lang)}</div>
-                        <DynamicChart
-                          spec={spec}
-                          ventas={ventas}
-                          serieBar={serieBar}
-                          mesActivo={mesActivo}
-                          lang={lang}
-                        />
+                        <DynamicChart spec={spec} ventas={ventas} serieBar={serieBar} mesActivo={mesActivo} lang={lang} />
                         {spec.notes && <div className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">{spec.notes}</div>}
                       </div>
                     ))}
@@ -688,7 +478,7 @@ export default function App() {
                 </div>
               )}
 
-              {/* NUEVO: Gráficos con datos reales de tu base (del mismo chat) */}
+              {/* Gráficos con datos reales (del chat) */}
               {dbCharts.length > 0 && (
                 <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4">
                   <div className="font-medium text-zinc-800 dark:text-zinc-200">
@@ -710,14 +500,53 @@ export default function App() {
       </div>
 
       {/* Drawer lateral */}
-      <SettingsDrawer
-        open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
-        lang={lang}
-        setLang={setLang}
-        theme={theme}
-        toggleTheme={toggle}
-      />
+      <SettingsDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} lang={lang} setLang={setLang} theme={theme} toggleTheme={toggle} />
     </div>
+  );
+}
+
+/* ===== Subcomponentes (KPI y BarChart por defecto) ===== */
+function KpiRow() {
+  const { kpis, loading } = (useSheetData() as any) || {};
+  const lang = (useLang("en")?.lang as Lang) || "en";
+  const euro = (n: number = 0) => n.toLocaleString("es-ES", { style: "currency", currency: "EUR", maximumFractionDigits: 0 });
+  const pct  = (n: number = 0) => `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
+  return (
+    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <KpiCard label={t(lang, "kpi.salesMonth")} value={kpis ? euro(kpis.ventasMes) : "—"} delta={kpis ? pct(kpis.deltaVentas) : "—"} positive={(kpis?.deltaVentas ?? 0) >= 0} loading={loading} />
+      <KpiCard label={t(lang, "kpi.newCustomers")} value={kpis?.nuevosMes ?? "—"} delta={kpis ? pct(kpis.deltaNuevos) : "—"} positive={(kpis?.deltaNuevos ?? 0) >= 0} loading={loading} />
+      <KpiCard label={t(lang, "kpi.avgTicket")} value={kpis ? euro(kpis.ticketMedio) : "—"} delta={kpis ? pct(kpis.deltaTicket) : "—"} positive={(kpis?.deltaTicket ?? 0) >= 0} loading={loading} />
+    </div>
+  );
+}
+
+function DefaultBarChart({ theme, tooltipStyle, loading, err, serieBar, lang }:{
+  theme: "dark"|"light"; tooltipStyle: React.CSSProperties; loading:boolean; err:any; serieBar:SerieBarPoint[]; lang:Lang;
+}) {
+  const tkey = (k:string)=>t(lang,k);
+  return (
+    <ChartCard title={tkey("chart.bar.title")}>
+      {loading ? (
+        <div className="h-full grid place-items-center text-sm text-zinc-500">{tkey("loading")}</div>
+      ) : err ? (
+        <div className="h-full grid place-items-center text-sm text-rose-600">
+          {tkey("error")}: {typeof err === "string" ? err : String((err as any)?.message ?? err)}
+        </div>
+      ) : !serieBar?.length ? (
+        <div className="h-full grid place-items-center text-sm text-zinc-500">{tkey("nodata")}</div>
+      ) : (
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={serieBar} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
+            <CartesianGrid strokeDasharray="3 3" strokeOpacity={0.2} />
+            <XAxis dataKey="mes" stroke="currentColor" />
+            <YAxis stroke="currentColor" />
+            <Tooltip contentStyle={tooltipStyle} />
+            <Legend />
+            <Bar dataKey="gastos" name={lang === "en" ? "Expenses" : "Gastos"} radius={[6, 6, 0, 0]} fill={theme === "dark" ? "#22c55e" : "#16a34a"} isAnimationActive animationDuration={800} />
+            <Bar dataKey="ventas" name={lang === "en" ? "Sales" : "Ventas"} radius={[6, 6, 0, 0]} fill={theme === "dark" ? "#3b82f6" : "#2563eb"} isAnimationActive animationDuration={800} />
+          </BarChart>
+        </ResponsiveContainer>
+      )}
+    </ChartCard>
   );
 }

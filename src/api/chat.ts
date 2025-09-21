@@ -1,58 +1,148 @@
+// api/chat.ts
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import { createClerkClient } from "@clerk/backend";
+import { Pool } from "pg";
 import { appQuery } from "./_lib/appdb";
 import { decryptJSON } from "./_lib/crypto";
-import { Pool } from "pg";
-import { discoverColumns, chooseTopCustomers, chooseSalesVsExpensesMonthly } from "./_lib/semantics";
+import { getUserIdFromReq, getOrCreateTenantForUser } from "./_lib/auth";
+import {
+  discoverColumns,
+  chooseTopCustomers,
+  chooseSalesVsExpensesMonthly,
+  chooseGenericTimeSeries,
+} from "./_lib/semantics";
 
-const clerk = createClerkClient({ secretKey: process.env.CLERK_SECRET_KEY! });
-const safe = <T=any>(x:any):T => (x && typeof x === "object") ? x as T : JSON.parse(String(x||"{}"));
+// ————————————————————————————————————————————————————————————
+// Utils
+// ————————————————————————————————————————————————————————————
+const safeBody = <T = any>(x: any): T => {
+  try {
+    return (x && typeof x === "object") ? x as T : JSON.parse(String(x || "{}"));
+  } catch {
+    return {} as T;
+  }
+};
 
+function parseLastNMonths(text: string): number | undefined {
+  const low = text.toLowerCase();
+  // en/es con y sin acento
+  const m =
+    low.match(/last\s+(\d+)\s+months/) ||
+    low.match(/últimos?\s+(\d+)\s+meses/) ||
+    low.match(/ultimos?\s+(\d+)\s+meses/);
+  return m ? Number(m[1]) : undefined;
+}
+
+function wantsTopCustomers(text: string): boolean {
+  const low = text.toLowerCase();
+  return (
+    low.includes("most profitable") ||
+    low.includes("top customers") ||
+    low.includes("best customers") ||
+    low.includes("clientes mas rentables") ||
+    low.includes("clientes más rentables") ||
+    low.includes("mejores clientes") ||
+    low.includes("top clientes") ||
+    low.includes("clientes que más gastan") ||
+    low.includes("clientes que mas gastan")
+  );
+}
+
+function wantsSalesVsExpenses(text: string): boolean {
+  const low = text.toLowerCase();
+  const en = low.includes("sales") && low.includes("expenses");
+  const es = low.includes("ventas") && low.includes("gastos");
+  return en || es;
+}
+
+function genSinceDate(lastN?: number): Date | null {
+  if (!lastN || !Number.isFinite(lastN)) return null;
+  // Aprox. N meses hacia atrás
+  return new Date(Date.now() - lastN * 30 * 24 * 3600 * 1000);
+}
+
+// ————————————————————————————————————————————————————————————
+// Handler
+// ————————————————————————————————————————————————————————————
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader("Content-Type", "application/json");
-  if (req.method !== "POST") return res.status(405).send(JSON.stringify({ error: "method_not_allowed" }));
+
+  if (req.method !== "POST") {
+    return res.status(405).send(JSON.stringify({ error: "method_not_allowed" }));
+  }
+
+  let pool: Pool | null = null;
 
   try {
-    // Auth → user → tenant → conexión activa
-    const token = (req.headers.authorization || "").replace(/^Bearer\s+/i,"");
-    const verified = await clerk.verifyToken(token);
-    const userId = verified.sub;
+    // 1) Auth → user
+    const clerkUserId = await getUserIdFromReq(req);
 
-    const [u] = await appQuery<{tenant_id:string}>("select tenant_id from users where clerk_user_id=$1",[userId]);
-    if (!u) return res.status(200).send(JSON.stringify({ reply: "No tenant found for this user.", charts: [] }));
+    // 2) Tenant para el usuario (autocreación si no existe)
+    const tenantId = await getOrCreateTenantForUser(clerkUserId);
 
-    const [conn] = await appQuery<{config_json_encrypted:Buffer}>(
-      "select config_json_encrypted from connections where tenant_id=$1 and is_active=true order by created_at desc limit 1",
-      [u.tenant_id]
+    // 3) Conexión activa (o fallback de dev)
+    const rowsConn = await appQuery<{ config_json_encrypted: string | Buffer }>(
+      "select config_json_encrypted from connections where tenant_id = $1 and is_active = true order by created_at desc limit 1",
+      [tenantId]
     );
-    if (!conn) return res.status(200).send(JSON.stringify({ reply: "Connect a data source first.", charts: [] }));
 
-    const { connectionString } = decryptJSON(conn.config_json_encrypted) as { connectionString: string };
-    const pool = new Pool({ connectionString, ssl: { rejectUnauthorized: false } });
-    const q = async (sql:string, params:any[]=[]) => (await pool.query(sql, params)).rows;
+    let connectionString: string | null = null;
+    if (rowsConn.length) {
+      // guardamos encryptJSON(...) como TEXT (JSON) → devolvemos string
+      const payload = rowsConn[0].config_json_encrypted;
+      const { connectionString: cs } = decryptJSON(
+        typeof payload === "string" ? Buffer.from(payload, "utf8") : (payload as Buffer)
+      ) as { connectionString: string };
+      connectionString = cs;
+    } else if (process.env.EXTERNAL_PG_URL) {
+      // Fallback de desarrollo / demo
+      connectionString = process.env.EXTERNAL_PG_URL!;
+    }
 
-    // Mensaje y NLU básico
-    const body = safe<{messages?:{role:"user"|"assistant";content:string}[]; lang?:"es"|"en";}>(req.body);
+    if (!connectionString) {
+      return res
+        .status(200)
+        .send(JSON.stringify({ reply: "Connect a data source first.", charts: [] }));
+    }
+
+    pool = new Pool({ connectionString, ssl: { rejectUnauthorized: false } });
+    const q = async <T = any>(sql: string, params: any[] = []) => {
+      const { rows } = await pool!.query(sql, params);
+      return rows as T[];
+    };
+
+    // 4) Leer mensaje y parámetros
+    type Msg = { role: "user" | "assistant"; content: string };
+    const body = safeBody<{
+      messages?: Msg[];
+      mesActivo?: string | null;
+      mesesDisponibles?: string[];
+      lang?: "es" | "en";
+      maxCharts?: number;
+    }>(req.body);
+
     const lang = body.lang || "en";
-    const text = Array.isArray(body.messages) && body.messages.length ? String(body.messages.at(-1)?.content || "") : "";
-    const low  = text.toLowerCase();
-    const monthsMatch = low.match(/last\s+(\d+)\s+months|últimos?\s+(\d+)\s+meses/);
-    const lastN = monthsMatch ? Number(monthsMatch[1] || monthsMatch[2]) : undefined;
+    const lastText =
+      (Array.isArray(body.messages) && body.messages.length
+        ? String(body.messages.at(-1)?.content || "")
+        : "").trim();
 
-    const wantTopCustomers    = low.includes("most profitable") || low.includes("top customers") || low.includes("clientes mas rentables") || low.includes("clientes más rentables");
-    const wantSalesVsExpenses = (low.includes("sales") && low.includes("expenses")) || (low.includes("ventas") && low.includes("gastos"));
+    const lastN = parseLastNMonths(lastText);
+    const since = genSinceDate(lastN);
 
-    // Descubrir esquema
+    // 5) Descubrir esquema externo
     const cols = await discoverColumns(q, "public");
 
-    const charts: any[] = [];
-    let reply = lang==="en" ? "Got it." : "Entendido.";
+    // 6) Intent → SQL
+    const charts: Array<{ spec: any; fields: string[]; rows: any[] }> = [];
+    let reply = lang === "en" ? "Got it." : "Entendido.";
 
-    if (wantTopCustomers) {
+    if (wantsTopCustomers(lastText)) {
       const pick = chooseTopCustomers(cols);
-      if (!pick) reply += lang==="en" ? " I couldn't find (amount + customer) columns." : " No encuentro (importe + cliente).";
-      else {
-        const since = lastN ? new Date(Date.now() - lastN*30*24*3600*1000) : null;
+      if (!pick) {
+        reply += lang === "en"
+          ? " I couldn't find (amount + customer) columns."
+          : " No encuentro columnas de (importe + cliente).";
+      } else {
         const sql = `
           SELECT ${pick.customer} AS label, SUM(${pick.amount}) AS value
           FROM ${pick.table}
@@ -62,13 +152,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           LIMIT 10
         `;
         const rows = await q(sql, since && pick.date ? [since] : []);
-        charts.push({ spec:{ type:"bar", x:"label", y:"value", title: lang==="en"?"Top customers by total spent":"Clientes más rentables" }, fields:["label","value"], rows });
+        charts.push({
+          spec: {
+            type: "bar",
+            x: "label",
+            y: "value",
+            title: lang === "en" ? "Top customers by total spent" : "Clientes más rentables",
+          },
+          fields: ["label", "value"],
+          rows,
+        });
       }
-    } else if (wantSalesVsExpenses) {
+    } else if (wantsSalesVsExpenses(lastText)) {
       const pick = chooseSalesVsExpensesMonthly(cols);
-      if (!pick) reply += lang==="en" ? " I couldn't find (sales + expenses + date)." : " No encuentro (ventas + gastos + fecha).";
-      else {
-        const since = lastN ? new Date(Date.now() - lastN*30*24*3600*1000) : null;
+      if (!pick) {
+        reply += lang === "en"
+          ? " I couldn't find (sales + expenses + date) columns."
+          : " No encuentro (ventas + gastos + fecha).";
+      } else {
         const sql = `
           SELECT to_char(date_trunc('month', ${pick.date}), 'YYYY-MM') AS label,
                  SUM(${pick.sales})    AS sales,
@@ -79,17 +180,55 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           ORDER BY 1
         `;
         const rows = await q(sql, since ? [since] : []);
-        charts.push({ spec:{ type:"line", x:"label", ys:["sales","expenses"], title: lang==="en"?"Sales vs Expenses":"Ventas vs Gastos" }, fields:["label","sales","expenses"], rows });
+        charts.push({
+          spec: {
+            type: "line",
+            x: "label",
+            ys: ["sales", "expenses"],
+            title: lang === "en" ? "Sales vs Expenses" : "Ventas vs Gastos",
+          },
+          fields: ["label", "sales", "expenses"],
+          rows,
+        });
       }
     } else {
-      reply = lang==="en"
-        ? "Tell me what to analyze, e.g., “most profitable customers last 3 months”, “sales vs expenses last 6 months”."
-        : "Dime qué analizar, p. ej., “clientes más rentables últimos 3 meses”, “ventas vs gastos últimos 6 meses”.";
+      // Serie temporal genérica (importe vs tiempo)
+      const pick = chooseGenericTimeSeries(cols);
+      if (!pick) {
+        reply =
+          lang === "en"
+            ? 'Tell me, e.g., "most profitable customers last 3 months" or "sales vs expenses last 6 months".'
+            : 'Pídeme, p. ej., "clientes más rentables últimos 3 meses" o "ventas vs gastos últimos 6 meses".';
+      } else {
+        const sql = `
+          SELECT to_char(date_trunc('month', ${pick.date}), 'YYYY-MM') AS label,
+                 SUM(${pick.amount}) AS value
+          FROM ${pick.table}
+          ${since ? `WHERE ${pick.date} >= $1` : ""}
+          GROUP BY 1
+          ORDER BY 1
+        `;
+        const rows = await q(sql, since ? [since] : []);
+        charts.push({
+          spec: {
+            type: "line",
+            x: "label",
+            y: "value",
+            title: lang === "en" ? "Monthly totals" : "Totales mensuales",
+          },
+          fields: ["label", "value"],
+          rows,
+        });
+      }
     }
 
-    await pool.end();
-    res.status(200).send(JSON.stringify({ reply, charts }));
-  } catch (e:any) {
-    res.status(200).send(JSON.stringify({ reply:`Error: ${e?.message || e}`, charts: [] }));
+    // 7) Responder
+    return res.status(200).send(JSON.stringify({ reply, charts }));
+  } catch (e: any) {
+    const msg = e?.message || String(e);
+    return res.status(200).send(JSON.stringify({ reply: `Error: ${msg}`, charts: [] }));
+  } finally {
+    // Importante en serverless: cerrar el pool si lo abrimos
+    try { await pool?.end(); } catch {}
   }
 }

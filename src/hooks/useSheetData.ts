@@ -1,25 +1,16 @@
+// src/hooks/useSheetData.ts
 import { useEffect, useState } from "react";
 
-/* === Tipos de datos === */
-export type VentasRow = {
-  fecha?: Date | null;
+type VentasRow = {
+  fecha?: string | Date | null;
   canal?: string | null;
   ventas?: number | null;
   gastos?: number | null;
-  mes?: string | null; // por si tu backend ya trae "YYYY-MM"
+  mes?: string | null;
 };
-
-export type ClientesRow = {
-  fecha?: Date | null;
-};
-
-export type SerieBarPoint = {
-  mes: string;
-  ventas: number;
-  gastos: number;
-};
-
-export type Kpis = {
+type ClientesRow = { fecha?: string | Date | null };
+type SerieBarPoint = { mes: string; ventas: number; gastos: number };
+type Kpis = {
   ventasMes: number;
   deltaVentas: number;
   nuevosMes: number;
@@ -27,16 +18,7 @@ export type Kpis = {
   ticketMedio: number;
   deltaTicket: number;
 };
-
-/* Respuesta esperada de /api/data (antes de convertir fechas) */
-type ApiDataRaw = {
-  ventas?: Array<Omit<VentasRow, "fecha"> & { fecha?: string | null }>;
-  clientes?: Array<Omit<ClientesRow, "fecha"> & { fecha?: string | null }>;
-  serieBar?: SerieBarPoint[];
-  kpis?: Kpis | null;
-};
-
-type UseSheetDataReturn = {
+type Return = {
   ventas: VentasRow[];
   clientes: ClientesRow[];
   serieBar: SerieBarPoint[];
@@ -45,54 +27,114 @@ type UseSheetDataReturn = {
   err: Error | string | null;
 };
 
-export function useSheetData(): UseSheetDataReturn {
-  const [kpis, setKpis] = useState<Kpis | null>(null);
-  const [serieBar, setSerieBar] = useState<SerieBarPoint[]>([]);
-  const [ventas, setVentas] = useState<VentasRow[]>([]);
-  const [clientes, setClientes] = useState<ClientesRow[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [err, setErr] = useState<Error | string | null>(null);
+const ym = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+
+const safeJSON = <T,>(txt: string): T | null => {
+  try {
+    return JSON.parse(txt) as T;
+  } catch {
+    return null;
+  }
+};
+
+export function useSheetData(): Return {
+  const [state, setState] = useState<Return>({
+    ventas: [],
+    clientes: [],
+    serieBar: [],
+    kpis: null,
+    loading: true,
+    err: null,
+  });
 
   useEffect(() => {
-    const ac = new AbortController();
+    const ventasUrl = import.meta.env.VITE_VENTAS_URL as string | undefined;
+    const clientesUrl = import.meta.env.VITE_CLIENTES_URL as string | undefined;
 
+    // Si no hay URLs, no hacemos fetch (evita <!doctype ...> y el error JSON)
+    if (!ventasUrl || !clientesUrl) {
+      setState((s) => ({
+        ...s,
+        loading: false,
+        err: null,
+        ventas: [],
+        clientes: [],
+        serieBar: [],
+        kpis: null,
+      }));
+      return;
+    }
+
+    let off = false;
     (async () => {
       try {
-        setLoading(true);
-        setErr(null);
+        const [rv, rc] = await Promise.all([fetch(ventasUrl), fetch(clientesUrl)]);
+        const ventasRaw = safeJSON<any[]>(await rv.text());
+        const clientesRaw = safeJSON<any[]>(await rc.text());
+        if (!ventasRaw || !clientesRaw) throw new Error("Bad JSON in ventas/clientes URL");
 
-        const r = await fetch("/api/data", {
-          cache: "no-store",
-          signal: ac.signal,
+        const ventas: VentasRow[] = ventasRaw.map((v) => {
+          const fecha = v.fecha ? new Date(v.fecha) : null;
+          const mes = fecha ? ym(fecha) : v.mes ?? null;
+          return { ...v, fecha, mes };
         });
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
 
-        const json = (await r.json()) as ApiDataRaw;
-
-        const v: VentasRow[] = (json.ventas ?? []).map((row) => ({
-          ...row,
-          fecha: row.fecha ? new Date(row.fecha) : null,
+        const clientes: ClientesRow[] = clientesRaw.map((c) => ({
+          ...c,
+          fecha: c.fecha ? new Date(c.fecha) : null,
         }));
 
-        const c: ClientesRow[] = (json.clientes ?? []).map((row) => ({
-          ...row,
-          fecha: row.fecha ? new Date(row.fecha) : null,
-        }));
+        const by = new Map<string, { ventas: number; gastos: number }>();
+        for (const r of ventas) {
+          if (!r?.mes) continue;
+          const x = by.get(r.mes) || { ventas: 0, gastos: 0 };
+          x.ventas += Number(r.ventas || 0);
+          x.gastos += Number(r.gastos || 0);
+          by.set(r.mes, x);
+        }
+        const serieBar: SerieBarPoint[] = Array.from(by.entries())
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([mes, v]) => ({ mes, ventas: v.ventas, gastos: v.gastos }));
 
-        setVentas(v);
-        setClientes(c);
-        setKpis(json.kpis ?? null);
-        setSerieBar(json.serieBar ?? []);
+        const last = serieBar.at(-1);
+        const prev = serieBar.at(-2);
+        const ventasMes = last?.ventas ?? 0;
+        const deltaVentas = prev ? ((ventasMes - prev.ventas) / (prev.ventas || 1)) * 100 : 0;
+        const nuevosMes = clientes.filter((c) => c.fecha && ym(c.fecha as Date) === last?.mes).length;
+        const prevNuevos = clientes.filter((c) => c.fecha && ym(c.fecha as Date) === prev?.mes).length;
+        const deltaNuevos = prev ? ((nuevosMes - prevNuevos) / (prevNuevos || 1)) * 100 : 0;
+        const ticketMedio = ventasMes / Math.max(1, nuevosMes);
+
+        if (!off) {
+          setState({
+            ventas,
+            clientes,
+            serieBar,
+            kpis: { ventasMes, deltaVentas, nuevosMes, deltaNuevos, ticketMedio, deltaTicket: 0 },
+            loading: false,
+            err: null,
+          });
+        }
       } catch (e: any) {
-        if (e?.name === "AbortError") return;
-        setErr(e?.message ? e as Error : (e?.toString?.() ?? "Error desconocido"));
-      } finally {
-        setLoading(false);
+        if (!off) {
+          setState((s) => ({
+            ...s,
+            loading: false,
+            err: e?.message || String(e),
+            ventas: [],
+            clientes: [],
+            serieBar: [],
+            kpis: null,
+          }));
+        }
       }
     })();
 
-    return () => ac.abort();
+    return () => {
+      off = true;
+    };
   }, []);
 
-  return { ventas, clientes, serieBar, kpis, loading, err };
+  return state;
 }
